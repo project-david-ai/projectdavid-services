@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - dev
+  workflow_dispatch:
 
 # CI is read-only. Only the main-branch release job can write commits/tags.
 permissions:
@@ -106,36 +107,36 @@ jobs:
       group: services-production-release
       cancel-in-progress: false
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'frankie336')) &&
+      (github.run_attempt == 1 || github.triggering_actor == 'frankie336') &&
+      (github.event_name != 'workflow_dispatch' || github.triggering_actor == 'frankie336')
     permissions:
       contents: read
     steps:
-      - name: Mint production release App token
-        id: release-app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ vars.SERVICES_RELEASE_APP_ID }}
-          private-key: ${{ secrets.SERVICES_RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: projectdavid-services
-          permission-contents: write
-          permission-issues: write
-          permission-pull-requests: write
       - name: 🧾 Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ steps.release-app-token.outputs.token }}
+          persist-credentials: false
 
       - name: Verify validated commit is still current
         id: gate
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential'
         run: |
           set -euo pipefail
-          git fetch origin main
+          git fetch origin refs/heads/main:refs/remotes/origin/main --tags
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          if [[ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]]; then
-            echo "::notice::Superseded workflow; no release from this run."
+          if [[ "$(git rev-parse refs/remotes/origin/main)" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Superseded workflow; dispatch against current main if recovery is needed."
             echo "active=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -147,11 +148,9 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 🔧 Install build and dev tools
+      - name: 🔧 Install build tools
         if: steps.gate.outputs.active == 'true'
-        run: |
-          python -m pip install --upgrade pip setuptools wheel build
-          pip install --index-url https://pypi.org/simple/ -e ".[dev]"
+        run: python -m pip install --upgrade pip setuptools wheel build
 
       - name: 🚀 Setup Node.js for semantic-release
         if: steps.gate.outputs.active == 'true'
@@ -169,60 +168,107 @@ jobs:
             @semantic-release/exec \
             conventional-changelog-conventionalcommits
 
-      - name: 🔎 Read current package version
+      - name: Detect existing release at validated HEAD
         if: steps.gate.outputs.active == 'true'
         id: before
         shell: bash
         run: |
+          set -euo pipefail
           version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+             [[ "$(git rev-parse --verify "refs/tags/v${version}^{commit}" 2>/dev/null || true)" == "$(git rev-parse HEAD)" ]]; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint production release App token
+        if: steps.gate.outputs.active == 'true'
+        id: release-app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.SERVICES_RELEASE_APP_ID }}
+          private-key: ${{ secrets.SERVICES_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: projectdavid-services
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
 
       - name: 🔢 Run semantic-release
-        if: steps.gate.outputs.active == 'true'
+        if: steps.gate.outputs.active == 'true' && steps.before.outputs.tagged != 'true'
         env:
           GITHUB_TOKEN: ${{ steps.release-app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential'
         run: npx semantic-release
 
-      - name: 🔎 Check for a new package version
+      - name: Verify stable release candidate
         if: steps.gate.outputs.active == 'true'
         id: after
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential'
+          BEFORE_VERSION: ${{ steps.before.outputs.version }}
         run: |
+          set -euo pipefail
           version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "$version" == "${{ steps.before.outputs.version }}" ]]; then
-            echo "No version change: skip build and PyPI publication"
+          git fetch origin refs/heads/main:refs/remotes/origin/main --tags
+          head="$(git rev-parse HEAD)"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$head" || { echo '::error::Main advanced; dispatch against current main.'; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" "$head"
+          tag_sha="$(git rev-parse --verify "refs/tags/v${version}^{commit}" 2>/dev/null || true)"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$tag_sha" == "$head" ]]; then
+            # Same-version recovery is allowed only from the exact stable tag.
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          elif [[ "$version" != "$BEFORE_VERSION" ]]; then
+            echo '::error::New version does not match a stable release tag at HEAD.'
+            exit 1
           else
-            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-               [[ "$(git rev-parse "refs/tags/v${version}^{commit}")" != "$(git rev-parse HEAD)" ]]; then
-              echo "::error::New package version does not match a stable release tag at HEAD."
-              exit 1
-            fi
-            echo "New package version: $version"
+            echo 'No stable release at HEAD; skip publication.'
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
           fi
 
       - name: 🏗️ Build Python package
-        if: steps.gate.outputs.active == 'true' && steps.before.outputs.version != steps.after.outputs.version
+        if: steps.after.outputs.publish == 'true'
         run: python -m build
 
       - name: 🛡️ Verify build artifacts
-        if: steps.gate.outputs.active == 'true' && steps.before.outputs.version != steps.after.outputs.version
+        if: steps.after.outputs.publish == 'true'
         run: |
           ls -lh dist
-          test -n "$(ls -A dist 2>/dev/null)" || (echo "dist/ is empty — build failed." && exit 1)
+          test -n "$(ls -A dist 2>/dev/null)" || (echo 'dist/ is empty — build failed.' && exit 1)
 
       - name: 📦 Publish to Production PyPI
-        if: steps.gate.outputs.active == 'true' && steps.before.outputs.version != steps.after.outputs.version
+        if: steps.after.outputs.publish == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           user: '__token__'
           password: ${{ secrets.PYPI_API_TOKEN }}
-          repository_url: ${{ env.PROD_PYPI_URL }}
+          repository-url: ${{ env.PROD_PYPI_URL }}
           skip-existing: true
 
       - name: Synchronize published main into dev
         if: steps.gate.outputs.active == 'true'
         shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential'
         run: |
           set -euo pipefail
           released_head=$(git rev-parse HEAD)
